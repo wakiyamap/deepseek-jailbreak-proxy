@@ -6,7 +6,8 @@
     "api_key": "",
     "api_key_env": "JB_API_KEY",
     "api_key_cmd": null,
-    "headers": {}
+    "headers": {},
+    "opencode_session": "auto"
   },
   "model": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
   "model_aliases": [
