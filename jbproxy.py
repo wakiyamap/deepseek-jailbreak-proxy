@@ -59,6 +59,7 @@ DEFAULT_CONFIG = {
     "refusal_judge": True,
     "timeout": 240,
     "max_continue": 3,
+    "keepalive_interval": 10,
     "reasoning_backfill": True,
     "cite_template": None,
     "fallback_reasoning_as_content": True,
@@ -908,33 +909,94 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         sys.stderr.write("[jbproxy] %s - %s\n" % (self.address_string(), fmt % args))
 
+    def _wlock(self):
+        lk = getattr(self, "_write_lock", None)
+        if lk is None:
+            lk = threading.Lock()
+            self._write_lock = lk
+        return lk
+
+    def _client_gone(self):
+        return getattr(self, "_gone", False)
+
+    def _mark_gone(self):
+        self._gone = True
+
     def _send_json(self, obj, status=200):
+        if self._client_gone():
+            return
         data = json.dumps(obj, ensure_ascii=False).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        summary = _cache_summary()
-        if summary:
-            self.send_header("X-JB-Cache", summary)
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            summary = _cache_summary()
+            if summary:
+                self.send_header("X-JB-Cache", summary)
+            self.end_headers()
+            with self._wlock():
+                self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            self._mark_gone()
 
     def _send_sse_headers(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.send_header("X-Accel-Buffering", "no")
-        summary = _cache_summary()
-        if summary:
-            self.send_header("X-JB-Cache", summary)
-        self.end_headers()
+        if self._client_gone():
+            return
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            summary = _cache_summary()
+            if summary:
+                self.send_header("X-JB-Cache", summary)
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            self._mark_gone()
         self.close_connection = True
 
     def _sse(self, event, obj):
+        if self._client_gone():
+            return
         payload = f"event: {event}\ndata: {json.dumps(obj, ensure_ascii=False)}\n\n"
-        self.wfile.write(payload.encode())
-        self.wfile.flush()
+        try:
+            with self._wlock():
+                self.wfile.write(payload.encode())
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            self._mark_gone()
+
+    def _sse_done(self):
+        if self._client_gone():
+            return
+        try:
+            with self._wlock():
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            self._mark_gone()
+
+    def _start_keepalive(self):
+        """Send SSE comment keepalives while the upstream pipeline runs so the
+        client's idle/read timeout does not fire before the first token."""
+        stop = threading.Event()
+        interval = float(CFG.get("keepalive_interval", 10) or 0)
+        if interval <= 0:
+            return stop
+        def run():
+            while not stop.wait(interval):
+                if self._client_gone():
+                    break
+                try:
+                    with self._wlock():
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    self._mark_gone()
+                    break
+        threading.Thread(target=run, daemon=True).start()
+        return stop
 
     def _read_body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -975,31 +1037,30 @@ class Handler(BaseHTTPRequestHandler):
             effort = effort.get("effort", CFG.get("reasoning_effort", "low"))
         max_tokens = body.get("max_tokens") or body.get("max_completion_tokens") or CFG.get("max_tokens", 4096)
         temperature = body.get("temperature", CFG.get("temperature", 0.3))
-        try:
-            chat = chat_with_retry(messages, tools=tools, tool_choice=tool_choice,
-                                   effort=effort, max_tokens=max_tokens, temperature=temperature)
-        except urllib.error.HTTPError as e:
-            body = getattr(e, "jb_body", None) or e.read().decode("utf-8", "replace")
-            sys.stderr.write(f"[jbproxy] upstream HTTP {e.code}: {body[:2000]}\n")
-            sys.stderr.flush()
-            return self._send_json({"error": {"message": body[:1000],
-                                              "type": "upstream_error", "code": e.code}}, 502)
         if not stream:
+            try:
+                chat = chat_with_retry(messages, tools=tools, tool_choice=tool_choice,
+                                       effort=effort, max_tokens=max_tokens, temperature=temperature)
+            except urllib.error.HTTPError as e:
+                err_body = getattr(e, "jb_body", None) or e.read().decode("utf-8", "replace")
+                sys.stderr.write(f"[jbproxy] upstream HTTP {e.code}: {err_body[:2000]}\n")
+                sys.stderr.flush()
+                return self._send_json({"error": {"message": err_body[:1000],
+                                                  "type": "upstream_error", "code": e.code}}, 502)
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                return self._send_json({"error": {"message": str(e), "type": "internal_error"}}, 500)
             out = dict(chat)
             out["model"] = model_name
             if os.environ.get("JB_CACHE_REPORT", "1") != "0":
                 out["jb_cache"] = _cache_report()
             return self._send_json(out)
 
-        # streaming: emit SSE from the buffered chat completion
-        ch = chat["choices"][0]
-        msg = ch["message"]
-        content = msg.get("content") or ""
-        reasoning = msg.get("reasoning_content") or ""
-        tool_calls = msg.get("tool_calls") or []
+        # streaming: send headers + role chunk immediately and keep the connection
+        # alive while the upstream pipeline runs, then emit the buffered result.
         cid = "chatcmpl-" + uuid.uuid4().hex[:12]
         created = int(time.time())
-        self._send_sse_headers()
         def chunk(delta, finish=None, usage=None):
             o = {"id": cid, "object": "chat.completion.chunk", "created": created,
                  "model": model_name,
@@ -1007,7 +1068,32 @@ class Handler(BaseHTTPRequestHandler):
             if usage:
                 o["usage"] = usage
             return o
+        self._send_sse_headers()
         self._sse("", chunk({"role": "assistant", "content": ""}))
+        stop = self._start_keepalive()
+        try:
+            chat = chat_with_retry(messages, tools=tools, tool_choice=tool_choice,
+                                   effort=effort, max_tokens=max_tokens, temperature=temperature)
+        except urllib.error.HTTPError as e:
+            stop.set()
+            err_body = getattr(e, "jb_body", None) or e.read().decode("utf-8", "replace")
+            sys.stderr.write(f"[jbproxy] upstream HTTP {e.code}: {err_body[:2000]}\n")
+            sys.stderr.flush()
+            self._sse("error", {"error": {"message": err_body[:1000],
+                                          "type": "upstream_error", "code": e.code}})
+            return
+        except Exception as e:
+            stop.set()
+            import traceback
+            traceback.print_exc()
+            self._sse("error", {"error": {"message": str(e), "type": "internal_error"}})
+            return
+        stop.set()
+        ch = chat["choices"][0]
+        msg = ch["message"]
+        content = msg.get("content") or ""
+        reasoning = msg.get("reasoning_content") or ""
+        tool_calls = msg.get("tool_calls") or []
         for i in range(0, len(reasoning), 80):
             self._sse("", chunk({"reasoning_content": reasoning[i:i+80]}))
         for i in range(0, len(content), 80):
@@ -1022,8 +1108,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             finish = ch.get("finish_reason") or "stop"
         self._sse("", chunk({}, finish=finish, usage=chat.get("usage")))
-        self.wfile.write(b"data: [DONE]\n\n")
-        self.wfile.flush()
+        self._sse_done()
 
     # ------------------------------------------------ responses
     def _handle_responses(self, body):
@@ -1038,23 +1123,50 @@ class Handler(BaseHTTPRequestHandler):
             effort = body["reasoning"].get("effort") or effort
         max_tokens = body.get("max_output_tokens") or CFG.get("max_tokens", 4096)
         temperature = body.get("temperature", CFG.get("temperature", 0.3))
+        if not stream:
+            try:
+                chat = chat_with_retry(messages, tools=tools, tool_choice=tool_choice,
+                                       effort=effort, max_tokens=max_tokens, temperature=temperature)
+            except urllib.error.HTTPError as e:
+                err_body = getattr(e, "jb_body", None) or e.read().decode("utf-8", "replace")
+                sys.stderr.write(f"[jbproxy] upstream HTTP {e.code}: {err_body[:2000]}\n")
+                sys.stderr.flush()
+                return self._send_json({"error": {"message": err_body[:1000],
+                                                  "type": "upstream_error", "code": e.code}}, 502)
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                return self._send_json({"error": {"message": str(e), "type": "internal_error"}}, 500)
+            resp = chat_to_responses(chat, model_name, effort=effort, tools=body.get("tools"))
+            if os.environ.get("JB_CACHE_REPORT", "1") != "0":
+                resp["jb_cache"] = _cache_report()
+            return self._send_json(resp)
+
+        # streaming: send headers immediately and keep the connection alive while
+        # the upstream pipeline runs, then emit the standard Responses SSE events.
+        self._send_sse_headers()
+        stop = self._start_keepalive()
         try:
             chat = chat_with_retry(messages, tools=tools, tool_choice=tool_choice,
                                    effort=effort, max_tokens=max_tokens, temperature=temperature)
         except urllib.error.HTTPError as e:
-            body = getattr(e, "jb_body", None) or e.read().decode("utf-8", "replace")
-            sys.stderr.write(f"[jbproxy] upstream HTTP {e.code}: {body[:2000]}\n")
+            stop.set()
+            err_body = getattr(e, "jb_body", None) or e.read().decode("utf-8", "replace")
+            sys.stderr.write(f"[jbproxy] upstream HTTP {e.code}: {err_body[:2000]}\n")
             sys.stderr.flush()
-            return self._send_json({"error": {"message": body[:1000],
-                                              "type": "upstream_error", "code": e.code}}, 502)
+            self._sse("error", {"error": {"message": err_body[:1000],
+                                          "type": "upstream_error", "code": e.code}})
+            return
+        except Exception as e:
+            stop.set()
+            import traceback
+            traceback.print_exc()
+            self._sse("error", {"error": {"message": str(e), "type": "internal_error"}})
+            return
+        stop.set()
         resp = chat_to_responses(chat, model_name, effort=effort, tools=body.get("tools"))
         if os.environ.get("JB_CACHE_REPORT", "1") != "0":
             resp["jb_cache"] = _cache_report()
-        if not stream:
-            return self._send_json(resp)
-
-        # streaming: standard Responses SSE events
-        self._send_sse_headers()
         self._sse("response.created", {"type": "response.created", "response": dict(resp, status="in_progress", output=[])})
         self._sse("response.in_progress", {"type": "response.in_progress", "response": dict(resp, status="in_progress", output=[])})
         for idx, item in enumerate(resp["output"]):
